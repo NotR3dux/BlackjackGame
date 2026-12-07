@@ -1,9 +1,15 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using Unity.Netcode;
+using Unity.Netcode.Transports.UTP;
 using UnityEngine;
 
-public class BlackjackGame : MonoBehaviour
+// Server (host) yang atur semua game. Client cuma kirim RPC (Hit, Stand, dll)
+// dan baca data dari NetworkVariable / NetworkList.
+public class BlackjackGame : NetworkBehaviour
 {
     // GAME SETTINGS
     public const int TARGET_SCORE = 21;
@@ -12,299 +18,375 @@ public class BlackjackGame : MonoBehaviour
     public const int BET_AMOUNT = 100;                  // default value bet
     public const float DEALER_DELAY = 1f;               // jeda dealer ambil kartu
     public const int HIDDEN_CARD = -1;
+    public const int MAX_SEATS = 4;
+    public const int DEALER_SEAT = 4;                   // kartu dengan seat 4 = kartu dealer
+    public const ushort PORT = 7777;
 
     static readonly string[] SUITS = { "clubs", "diamonds", "hearts", "spades" };
     static readonly string[] RANKS = { "A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K" };
 
-    [Serializable]
-    public class SeatData
+    // Data 1 kursi
+    public struct SeatData : INetworkSerializeByMemcpy, IEquatable<SeatData>
     {
         public bool isOccupied;
-        public int money = START_MONEY;
-        public int bet = 0;
-        public int nextBet = BET_AMOUNT;
-        public PlayerStatus status = PlayerStatus.Waiting;
-        public List<int> cards = new List<int>();
+        public ulong clientId;      // player yang duduk di kursi ini
+        public int money;
+        public int bet;
+        public int nextBet;
+        public PlayerStatus status;
+
+        public bool Equals(SeatData other)
+        {
+            return isOccupied == other.isOccupied && clientId == other.clientId && money == other.money
+                && bet == other.bet && nextBet == other.nextBet && status == other.status;
+        }
     }
 
-    [Serializable]
-    class TableState
+    // 1 kartu di meja. seat 0-3 = player, seat 4 = dealer
+    public struct TableCard : INetworkSerializeByMemcpy, IEquatable<TableCard>
     {
-        public int phase;
-        public int turnSeat;
-        public List<int> dealerCards = new List<int>();
-        public SeatData[] seats = new SeatData[4];
+        public int seat;
+        public int id;
+
+        public bool Equals(TableCard other) => seat == other.seat && id == other.id;
     }
 
-    public GamePhase phase = GamePhase.Waiting;
-    public int money;
-    public int bet;
-    public int nextBet = BET_AMOUNT;
-    public PlayerStatus status = PlayerStatus.Waiting;
-    public List<int> playerCards = new List<int>();
-    public List<int> dealerCards = new List<int>();
+    // NETWORK DATA: yang boleh ubah cuma server, client otomatis dapat update
+    public NetworkVariable<GamePhase> phase = new NetworkVariable<GamePhase>(GamePhase.Waiting);
+    public NetworkVariable<int> turnSeat = new NetworkVariable<int>(-1);   // giliran kursi mana (-1 = tidak ada)
+    public NetworkList<SeatData> seats;
+    public NetworkList<TableCard> cards;
 
-    public SeatData[] seatsData = new SeatData[4];
-    public int localSeat = 0;       // 0 = Seat 1, 1 = Seat 2, 2 = Seat 3, 3 = Seat 4
-    public int turnSeat = -1;       // Giliran kursi mana sekarang (0 -> 1 -> 2 -> 3)
-    public MultiplayerHost net;
-
+    // Data lokal (tidak dikirim)
     List<int> deck = new List<int>();
-    int dealerHiddenCard;
+    int dealerHiddenCard;           // kartu dealer yg ketutup, cuma server yg tahu
+    public string message = "";     // pesan koneksi untuk UI
+    public string hostIp = "";
 
     public event Action OnStateChanged;
 
     void Awake()
     {
-        for (int i = 0; i < 4; i++) seatsData[i] = new SeatData { isOccupied = (i == 0) };
+        // NetworkList harus dibuat di Awake
+        seats = new NetworkList<SeatData>();
+        cards = new NetworkList<TableCard>();
+    }
 
-        net = GetComponent<MultiplayerHost>();
-        if (net == null) net = gameObject.AddComponent<MultiplayerHost>();
-
-        net.OnAssignSeat = AssignEmptySeat;
-        net.OnClientCommand = OnClientCommand;
-        net.OnClientLeft = OnClientLeft;
-        net.OnStateReceived = ApplyNetworkState;
-        net.OnConnectionChanged = Changed;
-        net.OnHostLost = ResetDisconnectedTable;
+    void Start()
+    {
+        NetworkManager.Singleton.OnClientConnectedCallback += OnClientConnected;
+        NetworkManager.Singleton.OnClientDisconnectCallback += OnClientDisconnected;
         Changed();
     }
 
-    void ResetDisconnectedTable()
+    public override void OnDestroy()
     {
-        StopAllCoroutines();
-        localSeat = 0;
-        turnSeat = -1;
-        phase = GamePhase.Waiting;
-        dealerCards.Clear();
-        for (int i = 0; i < seatsData.Length; i++)
-            seatsData[i] = new SeatData { isOccupied = i == 0 };
+        if (NetworkManager.Singleton != null)
+        {
+            NetworkManager.Singleton.OnClientConnectedCallback -= OnClientConnected;
+            NetworkManager.Singleton.OnClientDisconnectCallback -= OnClientDisconnected;
+        }
+        base.OnDestroy();
     }
+
+    public override void OnNetworkSpawn()
+    {
+        // Kalau ada data berubah, kasih tau UI
+        phase.OnValueChanged += OnPhaseChanged;
+        turnSeat.OnValueChanged += OnTurnChanged;
+        seats.OnListChanged += OnSeatsChanged;
+        cards.OnListChanged += OnCardsChanged;
+
+        if (IsServer)
+        {
+            // Siapkan meja kosong, lalu host duduk di Seat 1
+            seats.Clear();
+            for (int i = 0; i < MAX_SEATS; i++) seats.Add(EmptySeat());
+            cards.Clear();
+            phase.Value = GamePhase.Waiting;
+            turnSeat.Value = -1;
+            AddPlayer(NetworkManager.LocalClientId);
+        }
+        Changed();
+    }
+
+    public override void OnNetworkDespawn()
+    {
+        phase.OnValueChanged -= OnPhaseChanged;
+        turnSeat.OnValueChanged -= OnTurnChanged;
+        seats.OnListChanged -= OnSeatsChanged;
+        cards.OnListChanged -= OnCardsChanged;
+        StopAllCoroutines();
+        Changed();
+    }
+
+    void OnPhaseChanged(GamePhase oldValue, GamePhase newValue) => Changed();
+    void OnTurnChanged(int oldValue, int newValue) => Changed();
+    void OnSeatsChanged(NetworkListEvent<SeatData> e) => Changed();
+    void OnCardsChanged(NetworkListEvent<TableCard> e) => Changed();
 
     void Changed()
     {
-        SeatData my = seatsData[localSeat];
-        money = my.money;
-        bet = my.bet;
-        nextBet = my.nextBet;
-        status = my.status;
-        playerCards = my.cards;
-
-        if (net != null && net.isConnected && net.isHost)
-        {
-            string json = JsonUtility.ToJson(new TableState
-            {
-                phase = (int)phase,
-                turnSeat = turnSeat,
-                dealerCards = dealerCards,
-                seats = seatsData
-            });
-            net.SendToClients(json);
-        }
-
         OnStateChanged?.Invoke();
     }
 
+    // CONNECTION (Host / Join)
+
     public string HostGame()
     {
-        localSeat = 0;
-        seatsData[0].isOccupied = true;
-        string address = net.StartHost();
-        Changed();
-        return address;
-    }
+        UnityTransport transport = NetworkManager.Singleton.GetComponent<UnityTransport>();
+        transport.SetConnectionData("127.0.0.1", PORT, "0.0.0.0");   // 0.0.0.0 = terima dari semua laptop di LAN
 
-    public void JoinGame(string address)
-    {
-        if (!CanChangeBet()) return;
-        net.Join(address);
-    }
-
-    int AssignEmptySeat()
-    {
-        for (int i = 1; i < 4; i++)
+        if (NetworkManager.Singleton.StartHost())
         {
-            if (!seatsData[i].isOccupied)
-            {
-                seatsData[i] = new SeatData { isOccupied = true };
-                return i;
-            }
+            hostIp = GetLocalIp();
+            message = "";
         }
-        return -1;
+        else message = "Host failed. Port " + PORT + " already used?";
+
+        Changed();
+        return hostIp;
     }
 
-    void OnClientLeft(int seat)
+    public void JoinGame(string ip)
     {
-        seatsData[seat].isOccupied = false;
-        seatsData[seat].cards.Clear();
-        seatsData[seat].bet = 0;
-        seatsData[seat].status = PlayerStatus.Waiting;
-        if (phase == GamePhase.PlayerTurn && turnSeat == seat) NextTurn(seat);
-        else Changed();
+        ip = ip.Trim();
+        if (!IPAddress.TryParse(ip, out _)) { message = "Wrong IP format. Example: 192.168.1.5"; Changed(); return; }
+
+        UnityTransport transport = NetworkManager.Singleton.GetComponent<UnityTransport>();
+        transport.SetConnectionData(ip, PORT);
+
+        message = NetworkManager.Singleton.StartClient() ? "Connecting to " + ip + "..." : "Join failed.";
+        Changed();
     }
 
-    void OnClientCommand(int seat, string cmd)
+    public bool IsOnline => NetworkManager.Singleton != null && NetworkManager.Singleton.IsListening;
+
+    void OnClientConnected(ulong clientId)
     {
-        if (cmd == "JOIN") Changed();
-        else if (cmd == "HIT") HitForSeat(seat);
-        else if (cmd == "STAND") StandForSeat(seat);
-        else if (cmd == "LESS") LessBetForSeat(seat);
-        else if (cmd == "MORE") MoreBetForSeat(seat);
+        if (IsServer) AddPlayer(clientId);
+        else { message = ""; Changed(); }
     }
 
-    void ApplyNetworkState(int localSeat, string json)
+    void OnClientDisconnected(ulong clientId)
     {
-        TableState s = JsonUtility.FromJson<TableState>(json);
-        if (s == null || !Enum.IsDefined(typeof(GamePhase), s.phase)
-            || s.turnSeat < -1 || s.turnSeat >= 4 || s.dealerCards == null
-            || s.seats == null || s.seats.Length != 4)
-            throw new ArgumentException("Invalid table state.");
-        foreach (int card in s.dealerCards)
-            if (card < HIDDEN_CARD || card >= 52) throw new ArgumentException("Invalid dealer card.");
-        foreach (var seat in s.seats)
+        if (IsServer)
         {
-            if (seat == null || seat.cards == null) throw new ArgumentException("Invalid seat.");
-            foreach (int card in seat.cards)
-                if (card < 0 || card >= 52) throw new ArgumentException("Invalid player card.");
-        }
-        this.localSeat = localSeat;
-        phase = (GamePhase)s.phase;
-        turnSeat = s.turnSeat;
-        dealerCards = s.dealerCards;
-        seatsData = s.seats;
-        Changed();
-    }
-
-    public bool IsHost() => net == null || (!net.IsJoining && (!net.isConnected || net.isHost));
-    public bool CanChangeBet() => (net == null || !net.IsJoining) && (phase == GamePhase.Waiting || phase == GamePhase.Result);
-
-    public void LessBet()
-    {
-        if (!IsHost()) { net.SendToHost("LESS"); return; }
-        LessBetForSeat(localSeat);
-    }
-
-    public void MoreBet()
-    {
-        if (!IsHost()) { net.SendToHost("MORE"); return; }
-        MoreBetForSeat(localSeat);
-    }
-
-    void LessBetForSeat(int s)
-    {
-        if (!CanChangeBet() || seatsData[s].nextBet - BET_AMOUNT < BET_AMOUNT) return;
-        seatsData[s].nextBet -= BET_AMOUNT;
-        Changed();
-    }
-
-    void MoreBetForSeat(int s)
-    {
-        if (!CanChangeBet() || seatsData[s].nextBet + BET_AMOUNT > seatsData[s].money) return;
-        seatsData[s].nextBet += BET_AMOUNT;
-        Changed();
-    }
-
-    public void StartRound()
-    {
-        if (!IsHost()) return;
-        if (phase == GamePhase.PlayerTurn || phase == GamePhase.DealerTurn) return;
-
-        NewDeck();
-        dealerCards.Clear();
-
-        for (int i = 0; i < 4; i++)
-        {
-            SeatData s = seatsData[i];
-            s.cards.Clear();
-
-            if (s.isOccupied && s.money >= s.nextBet)
-            {
-                s.money -= s.nextBet;
-                s.bet = s.nextBet;
-                s.cards.Add(DrawCard());
-                s.cards.Add(DrawCard());
-                s.status = GetScore(s.cards) == TARGET_SCORE ? PlayerStatus.Blackjack : PlayerStatus.Playing;
-            }
-            else
-            {
-                s.bet = 0;
-                s.status = PlayerStatus.Waiting;
-            }
+            RemovePlayer(clientId);
+            return;
         }
 
-        dealerCards.Add(DrawCard());
-        dealerHiddenCard = DrawCard();
-        dealerCards.Add(HIDDEN_CARD);
-
-        phase = GamePhase.PlayerTurn;
-        NextTurn(-1);
+        // Client: koneksi ke host putus / ditolak
+        string reason = NetworkManager.Singleton.DisconnectReason;
+        message = string.IsNullOrEmpty(reason) ? "Connection to host lost." : reason;
+        Changed();
     }
 
-    public void Hit()
+    void AddPlayer(ulong clientId)
     {
-        if (phase != GamePhase.PlayerTurn || turnSeat != localSeat) return;
-        if (!IsHost()) { net.SendToHost("HIT"); return; }
-        HitForSeat(localSeat);
-    }
+        if (!IsSpawned || FindSeat(clientId) >= 0) return;   // sudah punya kursi
 
-    public void Stand()
-    {
-        if (phase != GamePhase.PlayerTurn || turnSeat != localSeat) return;
-        if (!IsHost()) { net.SendToHost("STAND"); return; }
-        StandForSeat(localSeat);
-    }
-
-    void HitForSeat(int s)
-    {
-        if (phase != GamePhase.PlayerTurn || turnSeat != s) return;
-        SeatData seat = seatsData[s];
-        seat.cards.Add(DrawCard());
-
-        int score = GetScore(seat.cards);
-        if (score > TARGET_SCORE) { seat.status = PlayerStatus.Bust; NextTurn(s); }
-        else if (score == TARGET_SCORE) { seat.status = PlayerStatus.Blackjack; NextTurn(s); }
-        else Changed();
-    }
-
-    void StandForSeat(int s)
-    {
-        if (phase != GamePhase.PlayerTurn || turnSeat != s) return;
-        seatsData[s].status = PlayerStatus.Stand;
-        NextTurn(s);
-    }
-
-    void NextTurn(int current)
-    {
-        for (int next = current + 1; next < 4; next++)
+        for (int i = 0; i < MAX_SEATS; i++)
         {
-            if (seatsData[next].isOccupied && seatsData[next].status == PlayerStatus.Playing)
+            if (!seats[i].isOccupied)
             {
-                turnSeat = next;
-                Changed();
+                SeatData seat = EmptySeat();
+                seat.isOccupied = true;
+                seat.clientId = clientId;
+                seats[i] = seat;
                 return;
             }
         }
 
-        turnSeat = -1;
+        // Meja penuh, tolak player
+        NetworkManager.Singleton.DisconnectClient(clientId, "The table is full (max 4).");
+    }
+
+    void RemovePlayer(ulong clientId)
+    {
+        if (!IsSpawned) return;
+        int s = FindSeat(clientId);
+        if (s < 0) return;
+
+        seats[s] = EmptySeat();
+        RemoveCards(s);
+        if (phase.Value == GamePhase.PlayerTurn && turnSeat.Value == s) NextTurn(s);
+    }
+
+    // HELPERS
+
+    static SeatData EmptySeat()
+    {
+        return new SeatData { money = START_MONEY, nextBet = BET_AMOUNT, status = PlayerStatus.Waiting };
+    }
+
+    public int FindSeat(ulong clientId)
+    {
+        if (!IsSpawned) return -1;
+        for (int i = 0; i < seats.Count; i++)
+            if (seats[i].isOccupied && seats[i].clientId == clientId) return i;
+        return -1;
+    }
+
+    // Kursi kita sendiri (-1 kalau belum duduk)
+    public int LocalSeat => IsSpawned ? FindSeat(NetworkManager.LocalClientId) : -1;
+
+    // Ambil semua kartu milik 1 kursi (atau dealer)
+    public List<int> GetCards(int seat)
+    {
+        List<int> result = new List<int>();
+        if (!IsSpawned) return result;
+        foreach (TableCard card in cards)
+            if (card.seat == seat) result.Add(card.id);
+        return result;
+    }
+
+    void AddCard(int seat, int id)
+    {
+        cards.Add(new TableCard { seat = seat, id = id });
+    }
+
+    void RemoveCards(int seat)
+    {
+        for (int i = cards.Count - 1; i >= 0; i--)
+            if (cards[i].seat == seat) cards.RemoveAt(i);
+    }
+
+    public bool CanChangeBet => phase.Value == GamePhase.Waiting || phase.Value == GamePhase.Result;
+
+    // BUTTONS (dipanggil dari UI, lalu kirim RPC ke server)
+
+    public void Hit() { if (IsSpawned) HitRpc(); }
+    public void Stand() { if (IsSpawned) StandRpc(); }
+    public void LessBet() { if (IsSpawned) ChangeBetRpc(-BET_AMOUNT); }
+    public void MoreBet() { if (IsSpawned) ChangeBetRpc(BET_AMOUNT); }
+
+    public void StartRound()
+    {
+        if (IsServer && IsSpawned) StartRoundServer();
+    }
+
+    // RPC: jalan di server. Server cek dulu apa benar giliran player itu.
+
+    [Rpc(SendTo.Server)]
+    void HitRpc(RpcParams rpcParams = default)
+    {
+        int s = FindSeat(rpcParams.Receive.SenderClientId);
+        if (phase.Value != GamePhase.PlayerTurn || turnSeat.Value != s) return;
+
+        AddCard(s, DrawCard());
+        int score = GetScore(GetCards(s));
+        if (score > TARGET_SCORE) { SetStatus(s, PlayerStatus.Bust); NextTurn(s); }
+        else if (score == TARGET_SCORE) { SetStatus(s, PlayerStatus.Blackjack); NextTurn(s); }
+    }
+
+    [Rpc(SendTo.Server)]
+    void StandRpc(RpcParams rpcParams = default)
+    {
+        int s = FindSeat(rpcParams.Receive.SenderClientId);
+        if (phase.Value != GamePhase.PlayerTurn || turnSeat.Value != s) return;
+
+        SetStatus(s, PlayerStatus.Stand);
+        NextTurn(s);
+    }
+
+    [Rpc(SendTo.Server)]
+    void ChangeBetRpc(int amount, RpcParams rpcParams = default)
+    {
+        int s = FindSeat(rpcParams.Receive.SenderClientId);
+        if (s < 0 || !CanChangeBet) return;
+        if (amount != BET_AMOUNT && amount != -BET_AMOUNT) return;   // cuma boleh +100 / -100
+
+        SeatData seat = seats[s];
+        int newBet = seat.nextBet + amount;
+        if (newBet < BET_AMOUNT || newBet > seat.money) return;
+        seat.nextBet = newBet;
+        seats[s] = seat;   // struct: ubah copy-nya, lalu simpan balik ke list
+    }
+
+    void SetStatus(int s, PlayerStatus status)
+    {
+        SeatData seat = seats[s];
+        seat.status = status;
+        seats[s] = seat;
+    }
+
+    // GAME FLOW (cuma jalan di server)
+
+    void StartRoundServer()
+    {
+        if (!CanChangeBet) return;
+
+        // Cek ada yang bisa bet atau tidak
+        bool anyPlayer = false;
+        for (int i = 0; i < MAX_SEATS; i++)
+            if (seats[i].isOccupied && seats[i].money >= seats[i].nextBet) anyPlayer = true;
+        if (!anyPlayer) return;
+
+        NewDeck();
+        cards.Clear();
+
+        for (int i = 0; i < MAX_SEATS; i++)
+        {
+            SeatData seat = seats[i];
+            if (seat.isOccupied && seat.money >= seat.nextBet)
+            {
+                seat.money -= seat.nextBet;
+                seat.bet = seat.nextBet;
+                AddCard(i, DrawCard());
+                AddCard(i, DrawCard());
+                seat.status = GetScore(GetCards(i)) == TARGET_SCORE ? PlayerStatus.Blackjack : PlayerStatus.Playing;
+            }
+            else
+            {
+                seat.bet = 0;
+                seat.status = PlayerStatus.Waiting;
+            }
+            seats[i] = seat;
+        }
+
+        // Dealer: 1 kartu kebuka, 1 ketutup (client cuma lihat -1)
+        AddCard(DEALER_SEAT, DrawCard());
+        dealerHiddenCard = DrawCard();
+        AddCard(DEALER_SEAT, HIDDEN_CARD);
+
+        phase.Value = GamePhase.PlayerTurn;
+        NextTurn(-1);
+    }
+
+    void NextTurn(int current)
+    {
+        for (int next = current + 1; next < MAX_SEATS; next++)
+        {
+            if (seats[next].isOccupied && seats[next].status == PlayerStatus.Playing)
+            {
+                turnSeat.Value = next;
+                return;
+            }
+        }
+
+        turnSeat.Value = -1;
         StartCoroutine(DealerTurn());
-        Changed();
     }
 
     IEnumerator DealerTurn()
     {
-        phase = GamePhase.DealerTurn;
-        dealerCards[1] = dealerHiddenCard;
-        Changed();
+        phase.Value = GamePhase.DealerTurn;
+
+        // Buka kartu dealer yang ketutup
+        for (int i = 0; i < cards.Count; i++)
+            if (cards[i].seat == DEALER_SEAT && cards[i].id == HIDDEN_CARD)
+                cards[i] = new TableCard { seat = DEALER_SEAT, id = dealerHiddenCard };
         yield return new WaitForSeconds(DEALER_DELAY);
 
+        // Dealer cuma ambil kartu kalau masih ada player yang belum bust
         bool anyAlive = false;
-        for (int i = 0; i < 4; i++)
-            if (seatsData[i].bet > 0 && seatsData[i].status != PlayerStatus.Bust) anyAlive = true;
+        for (int i = 0; i < MAX_SEATS; i++)
+            if (seats[i].bet > 0 && seats[i].status != PlayerStatus.Bust) anyAlive = true;
 
-        while (anyAlive && GetScore(dealerCards) < DEALER_STOP)
+        while (anyAlive && GetScore(GetCards(DEALER_SEAT)) < DEALER_STOP)
         {
-            dealerCards.Add(DrawCard());
-            Changed();
+            AddCard(DEALER_SEAT, DrawCard());
             yield return new WaitForSeconds(DEALER_DELAY);
         }
 
@@ -313,26 +395,28 @@ public class BlackjackGame : MonoBehaviour
 
     void FinishRound()
     {
-        int dealerScore = GetScore(dealerCards);
+        int dealerScore = GetScore(GetCards(DEALER_SEAT));
 
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < MAX_SEATS; i++)
         {
-            SeatData s = seatsData[i];
-            if (s.bet == 0) continue;
+            SeatData seat = seats[i];
+            if (seat.bet == 0) continue;
 
-            int pScore = GetScore(s.cards);
-            if (pScore > TARGET_SCORE) s.status = PlayerStatus.Lose;
-            else if (dealerScore > TARGET_SCORE || pScore > dealerScore) { s.status = PlayerStatus.Win; s.money += s.bet * 2; }
-            else if (pScore == dealerScore) { s.status = PlayerStatus.Draw; s.money += s.bet; }
-            else s.status = PlayerStatus.Lose;
+            int score = GetScore(GetCards(i));
+            if (score > TARGET_SCORE) seat.status = PlayerStatus.Lose;
+            else if (dealerScore > TARGET_SCORE || score > dealerScore) { seat.status = PlayerStatus.Win; seat.money += seat.bet * 2; }
+            else if (score == dealerScore) { seat.status = PlayerStatus.Draw; seat.money += seat.bet; }
+            else seat.status = PlayerStatus.Lose;
 
-            s.bet = 0;
-            if (s.nextBet > s.money) s.nextBet = Mathf.Max(BET_AMOUNT, s.money);
+            seat.bet = 0;
+            if (seat.nextBet > seat.money) seat.nextBet = Mathf.Max(BET_AMOUNT, seat.money);
+            seats[i] = seat;
         }
 
-        phase = GamePhase.Result;
-        Changed();
+        phase.Value = GamePhase.Result;
     }
+
+    // DECK & SCORE
 
     void NewDeck()
     {
@@ -361,10 +445,10 @@ public class BlackjackGame : MonoBehaviour
         return rank + 1;
     }
 
-    public static int GetScore(List<int> cards)
+    public static int GetScore(List<int> cardList)
     {
         int total = 0, aceCount = 0;
-        foreach (int card in cards)
+        foreach (int card in cardList)
         {
             if (card == HIDDEN_CARD) continue;
             total += GetValue(card);
@@ -378,6 +462,19 @@ public class BlackjackGame : MonoBehaviour
     {
         if (cardId == HIDDEN_CARD) return "back_dark";
         return SUITS[cardId / 13] + "_" + RANKS[cardId % 13];
+    }
+
+    // Cari IP LAN laptop ini (yang 192.168.x.x diutamakan)
+    static string GetLocalIp()
+    {
+        string fallback = "127.0.0.1";
+        foreach (IPAddress ip in Dns.GetHostEntry(Dns.GetHostName()).AddressList)
+        {
+            if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
+            if (ip.ToString().StartsWith("192.168.")) return ip.ToString();
+            if (fallback == "127.0.0.1") fallback = ip.ToString();
+        }
+        return fallback;
     }
 }
 

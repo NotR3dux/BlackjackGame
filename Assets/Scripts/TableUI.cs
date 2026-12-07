@@ -27,7 +27,7 @@ public class TableUI : MonoBehaviour
     public Button lessBetButton;
     public Button moreBetButton;
 
-    // Hubungkan ke HostButton, JoinButton dan Join Text (InputField) yang ada di scene
+    // Host / Join (LAN)
     public Button hostButton;
     public Button joinButton;
     public InputField joinTextInput;
@@ -39,6 +39,7 @@ public class TableUI : MonoBehaviour
     public float disabledTextAlpha = 0.4f;
 
     bool needRefresh = true;
+    bool wasOnline = false;
     Dictionary<string, Sprite> spriteCache = new Dictionary<string, Sprite>();
 
     void Awake()
@@ -49,28 +50,25 @@ public class TableUI : MonoBehaviour
         lessBetButton.onClick.AddListener(game.LessBet);
         moreBetButton.onClick.AddListener(game.MoreBet);
 
-        if (hostButton != null)
+        hostButton.onClick.AddListener(() =>
         {
-            hostButton.onClick.AddListener(() =>
-            {
-                string address = game.HostGame();
-                if (joinTextInput != null && !string.IsNullOrEmpty(address)) joinTextInput.text = address;
-            });
-        }
-
-        if (joinButton != null)
-        {
-            joinButton.onClick.AddListener(() =>
-            {
-                if (joinTextInput != null) game.JoinGame(joinTextInput.text);
-            });
-        }
+            string ip = game.HostGame();
+            if (!string.IsNullOrEmpty(ip)) joinTextInput.text = ip;
+        });
+        joinButton.onClick.AddListener(() => game.JoinGame(joinTextInput.text));
 
         game.OnStateChanged += () => needRefresh = true;
     }
 
     void Update()
     {
+        // Refresh juga saat status online berubah (host / join / disconnect)
+        if (game.IsOnline != wasOnline)
+        {
+            wasOnline = game.IsOnline;
+            needRefresh = true;
+        }
+
         if (needRefresh)
         {
             needRefresh = false;
@@ -81,17 +79,19 @@ public class TableUI : MonoBehaviour
     void Refresh()
     {
         // Dealer
-        ShowCards(dealerCardArea, game.dealerCards);
-        dealerText.text = game.dealerCards.Count > 0 ? "DEALER   Score: " + BlackjackGame.GetScore(game.dealerCards) : "DEALER";
+        List<int> dealerCards = game.GetCards(BlackjackGame.DEALER_SEAT);
+        ShowCards(dealerCardArea, dealerCards);
+        dealerText.text = dealerCards.Count > 0 ? "DEALER   Score: " + BlackjackGame.GetScore(dealerCards) : "DEALER";
 
-        // Tampilkan Seat 1 - Seat 4
+        // Seat 1 - Seat 4
+        int mySeat = game.LocalSeat;
         for (int i = 0; i < seats.Length; i++)
         {
-            if (i < 4 && game.seatsData[i].isOccupied)
+            if (game.IsSpawned && i < game.seats.Count && game.seats[i].isOccupied)
             {
-                bool isTurn = (game.phase == GamePhase.PlayerTurn && game.turnSeat == i);
-                string name = (i == game.localSeat) ? $"Player {i + 1} (You)" : $"Player {i + 1}";
-                ShowPlayer(seats[i], game.seatsData[i], name, isTurn);
+                bool isTurn = game.phase.Value == GamePhase.PlayerTurn && game.turnSeat.Value == i;
+                string name = (i == mySeat) ? $"Player {i + 1} (You)" : $"Player {i + 1}";
+                ShowPlayer(seats[i], game.seats[i], game.GetCards(i), name, isTurn);
             }
             else
             {
@@ -99,22 +99,22 @@ public class TableUI : MonoBehaviour
             }
         }
 
-        infoText.text = GetInfoText();
+        infoText.text = GetInfoText(mySeat);
 
-        bool myTurn = (game.phase == GamePhase.PlayerTurn && game.turnSeat == game.localSeat);
-        BlackjackGame.SeatData mySeat = game.seatsData[game.localSeat];
+        // Buttons
+        bool hasSeat = mySeat >= 0;
+        bool myTurn = hasSeat && game.phase.Value == GamePhase.PlayerTurn && game.turnSeat.Value == mySeat;
+        bool canBet = hasSeat && game.CanChangeBet;
 
         SetButton(hitButton, myTurn);
         SetButton(standButton, myTurn);
-        SetButton(startButton, game.IsHost() && (game.phase == GamePhase.Waiting || game.phase == GamePhase.Result));
+        SetButton(startButton, game.IsServer && game.IsSpawned && game.CanChangeBet);
+        SetButton(lessBetButton, canBet && game.seats[mySeat].nextBet > BlackjackGame.BET_AMOUNT);
+        SetButton(moreBetButton, canBet && game.seats[mySeat].nextBet + BlackjackGame.BET_AMOUNT <= game.seats[mySeat].money);
 
-        SetButton(lessBetButton, game.CanChangeBet() && mySeat.nextBet > BlackjackGame.BET_AMOUNT);
-        SetButton(moreBetButton, game.CanChangeBet() && mySeat.nextBet + BlackjackGame.BET_AMOUNT <= mySeat.money);
-
-        // Host / Join hanya bisa diklik kalau belum terhubung
-        bool online = game.net != null && (game.net.isConnected || game.net.IsJoining);
-        if (hostButton != null) SetButton(hostButton, !online);
-        if (joinButton != null) SetButton(joinButton, !online && game.CanChangeBet());
+        // Host / Join cuma bisa diklik kalau belum online
+        SetButton(hostButton, !game.IsOnline);
+        SetButton(joinButton, !game.IsOnline);
     }
 
     void SetButton(Button button, bool isOn)
@@ -126,18 +126,18 @@ public class TableUI : MonoBehaviour
         text.color = color;
     }
 
-    void ShowPlayer(Seat seat, BlackjackGame.SeatData data, string playerName, bool isTurn)
+    void ShowPlayer(Seat seat, BlackjackGame.SeatData data, List<int> cards, string playerName, bool isTurn)
     {
         seat.nameText.text = playerName;
 
         string info = "Money: " + data.money;
         info += "   Bet: " + (data.bet > 0 ? data.bet : data.nextBet);
-        if (data.cards.Count > 0) info += "\nScore: " + BlackjackGame.GetScore(data.cards);
+        if (cards.Count > 0) info += "\nScore: " + BlackjackGame.GetScore(cards);
         info += "\n" + data.status;
         seat.infoText.text = info;
 
         seat.background.color = isTurn ? turnColor : seatColor;
-        ShowCards(seat.cardArea, data.cards);
+        ShowCards(seat.cardArea, cards);
     }
 
     void ShowEmptySeat(Seat seat, int index)
@@ -148,23 +148,29 @@ public class TableUI : MonoBehaviour
         ShowCards(seat.cardArea, new List<int>());
     }
 
-    string GetInfoText()
+    string GetInfoText(int mySeat)
     {
-        if (game.net != null && (game.net.IsJoining || !game.net.isConnected)
-            && !string.IsNullOrEmpty(game.net.ConnectionMessage))
-            return game.net.ConnectionMessage;
-        bool roundOver = game.phase == GamePhase.Waiting || game.phase == GamePhase.Result;
-        if (roundOver && game.money < BlackjackGame.BET_AMOUNT) return "Game Over";
+        if (!string.IsNullOrEmpty(game.message)) return game.message;
+        if (!game.IsSpawned) return "Click HOST to open a table (solo is ok), or type the host IP and click JOIN";
+        if (mySeat < 0) return "Waiting for a seat...";
 
-        switch (game.phase)
+        BlackjackGame.SeatData me = game.seats[mySeat];
+        bool roundOver = game.CanChangeBet;
+        if (roundOver && me.money < BlackjackGame.BET_AMOUNT) return "Game Over";
+
+        switch (game.phase.Value)
         {
             case GamePhase.Waiting:
-                if (game.net != null && !game.net.isConnected) return "Host a LAN table, enter the host’s LAN IP to join, or start solo.";
-                if (game.net != null && game.net.isHost) return game.net.ConnectionMessage + " Press START when ready.";
-                return game.IsHost() ? "Klik START untuk mulai" : "Tunggu Host klik START";
-            case GamePhase.PlayerTurn: return game.turnSeat == game.localSeat ? "Your Turn (Hit or Stand)" : $"Player {game.turnSeat + 1} Turn";
-            case GamePhase.DealerTurn: return "Dealer Turn";
-            case GamePhase.Result: return "You " + game.status + "!";
+                return game.IsServer ? "Your IP: " + game.hostIp + "   Click START when ready" : "Waiting for host to click START";
+            case GamePhase.PlayerTurn:
+                if (me.status == PlayerStatus.Waiting) return "You join next round";
+                return game.turnSeat.Value == mySeat ? "Your Turn (Hit or Stand)" : $"Player {game.turnSeat.Value + 1} Turn";
+            case GamePhase.DealerTurn:
+                return "Dealer Turn";
+            case GamePhase.Result:
+                if (me.status == PlayerStatus.Win || me.status == PlayerStatus.Lose || me.status == PlayerStatus.Draw)
+                    return "You " + me.status + "!";
+                return "Round over";
         }
         return "";
     }
